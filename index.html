@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Arbolito ASCII</title>
+<style>
+  html,body{margin:0;height:100%;background:#03060d;overflow:hidden}
+  canvas{display:block;width:100vw;height:100vh;cursor:grab;touch-action:none}
+  canvas:active{cursor:grabbing}
+  p{position:fixed;left:0;right:0;margin:0;text-align:center;pointer-events:none;text-shadow:0 0 4px #03060d,0 0 8px #03060d,0 0 12px #03060d;
+    font-family:ui-monospace,"JetBrains Mono","DejaVu Sans Mono",monospace}
+  #hint{bottom:14px;font-size:13px;color:#a9bdd6;transition:opacity 1.5s}
+  #err{top:45%;font-size:16px;color:#fff}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<p id="hint">arrastra para girar · clic para cambiar las luces · F pantalla completa</p>
+<p id="err"></p>
+<script>
+// Árbol 3D dibujado con caracteres, sin dependencias.
+// Paso 1: la escena (hebras, luces, nieve) se dibuja en una textura pequeña.
+// Paso 2: cada celda elige un carácter; el trazo sigue el ángulo de las hojas.
+// La idea de los trazos que giran viene de yusen-dev/living-ascii (MIT).
+// ?t=12 congela la animación en ese segundo.
+const cv = document.getElementById('c');
+const gl = cv.getContext('webgl2', {antialias:false, alpha:false});
+if (!gl) { document.getElementById('err').textContent = 'Este navegador no tiene WebGL2.'; throw Error('sin WebGL2'); }
+
+const SX = 3, SY = 4;                       // muestras por celda
+let seed = 7;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const rr = (a, b) => a + (b - a) * rnd();
+const TAU = Math.PI * 2;
+
+/* ---------- shaders ---------- */
+const COMMON = `#version 300 es
+precision highp float; precision highp int;
+uniform mat4 uVP; uniform float uT,uRot,uWind,uGrow,uOn; uniform int uMode; uniform vec2 uRes;
+vec3 place(vec3 p){
+  float c=cos(uRot),s=sin(uRot); p.xz=mat2(c,s,-s,c)*p.xz;
+  float k=p.y*p.y*.012;
+  p.x+=k*(sin(uT*.9)*.6+uWind*5.); p.z+=k*cos(uT*.7)*.5;
+  return p;
+}
+float bulb(float ph,float h){
+  if(h>uOn*3.6) return 0.;
+  if(uMode==1) return .12+1.1*pow(.5+.5*sin(h*5.-uT*4.),4.);
+  if(uMode==2) return .85+.15*sin(uT*1.3+ph);
+  return .22+.9*pow(.5+.5*sin(uT*1.7+ph*6.283),2.);
+}`;
+const OUT = `
+layout(location=0) out vec4 oCol; layout(location=1) out vec4 oDir; layout(location=2) out vec4 oGlow;`;
+
+const progs = {
+strand: [COMMON + `
+uniform vec2 uPx; in vec3 aPos,aOther,aCol,aLit; in vec2 aInfo; // aInfo: fase de la luz, 1 si es punta
+out vec3 vC; out vec2 vD;
+void main(){
+  vec3 p=aPos,o=aOther;
+  float fl=sin(uT*2.3+p.x*4.+p.y*3.+p.z*5.)*.012+uWind*.05;
+  if(aInfo.y>.5) p+=vec3(fl,fl*.4,fl); else o+=vec3(fl,fl*.4,fl);
+  vec4 a=uVP*vec4(place(p),1.), b=uVP*vec4(place(o),1.);
+  vec2 d=(b.xy/b.w-a.xy/a.w)*uRes; d.x*=uPx.y; d=normalize(d+1e-5);
+  vD=vec2(d.x*d.x-d.y*d.y,2.*d.x*d.y);
+  float fog=clamp(1.25-(a.w-5.6)*.3,.3,1.2);
+  vC=aCol*fog+aLit*bulb(aInfo.x,p.y)*.85;
+  gl_Position=min(aPos.y,aOther.y)>uGrow*3.5?vec4(2,2,2,1):a;
+}`, `#version 300 es
+precision highp float; in vec3 vC; in vec2 vD;` + OUT + `
+void main(){ oCol=vec4(vC,1); oDir=vec4(vD*.5+.5,1,1); oGlow=vec4(0,0,0,1); }`],
+
+ball: [COMMON + `
+in vec3 aPos,aCol; in vec3 aInfo; // fase, radio, 1 = foco
+out vec3 vC; out float vE,vB;
+void main(){
+  vec4 a=uVP*vec4(place(aPos),1.);
+  gl_Position=aPos.y>uGrow*3.5?vec4(2,2,2,1):a; vC=aCol; vE=aInfo.z; vB=bulb(aInfo.x,aPos.y);
+  gl_PointSize=max(aInfo.y*uRes.y/a.w*2.4,2.);
+}`, `#version 300 es
+precision highp float; in vec3 vC; in float vE,vB; uniform vec2 uPx;` + OUT + `
+void main(){
+  vec2 q=gl_PointCoord*2.-1.; q.x*=uPx.y; if(dot(q,q)>1.) discard;
+  float z=sqrt(1.-dot(q,q)); vec3 n=vec3(q.x,-q.y,z);
+  if(vE>.5){ oCol=vec4(mix(vC*.35,mix(vC,vec3(1),.35)*1.2,min(vB,1.)),1); oGlow=vec4(vC*vB,1); }
+  else {
+    float l=max(dot(n,normalize(vec3(-.5,.7,.6))),0.);
+    oCol=vec4(vC*(.25+.9*l)+pow(l,18.)*.9,1); oGlow=vec4(vC*pow(l,10.)*.25,1);
+  }
+  oDir=vec4(.5,.5,0,1);
+}`],
+
+mesh: [COMMON + `
+in vec3 aPos,aCol; in float aE; out vec3 vC; out float vE; uniform float uSpin;
+void main(){
+  vec3 p=aPos;
+  if(aE>.5){ p.y-=3.42; float c=cos(uSpin),s=sin(uSpin); p.xz=mat2(c,s,-s,c)*p.xz; p*=smoothstep(.9,1.,uGrow); p.y+=3.42; }
+  vC=aCol; vE=aE; gl_Position=uVP*vec4(place(p),1.);
+}`, `#version 300 es
+precision highp float; in vec3 vC; in float vE; uniform float uT,uOn;` + OUT + `
+void main(){
+  float k=smoothstep(.85,1.,uOn)*(.85+.15*sin(uT*3.));
+  oCol=vec4(vE>.5?vC*(.45+.75*k):vC,1); oGlow=vec4(vE>.5?vec3(1.,.75,.3)*k*1.:vec3(0),1); oDir=vec4(.5,.5,0,1);
+}`],
+
+snow: [COMMON + `
+in vec4 aSeed; out float vA;
+void main(){
+  float v=.25+aSeed.w*.35;
+  vec3 p=vec3(aSeed.x*12.-6.,6.-mod(aSeed.y*6.+uT*v,6.),aSeed.z*9.-4.5);
+  p.x+=sin(uT*.8+aSeed.w*30.)*.25+uWind*(6.-p.y)*.6;
+  vec4 a=uVP*vec4(p,1.); gl_Position=a; vA=clamp(1.5-a.w*.11,.25,1.);
+  gl_PointSize=clamp(.011*uRes.y/a.w*2.4,1.,3.5);
+}`, `#version 300 es
+precision highp float; in float vA;` + OUT + `
+void main(){ oCol=vec4(vec3(.8,.9,1.)*vA,1); oDir=vec4(.5,.5,0,1); oGlow=vec4(0,0,0,1); }`],
+
+sky: [`#version 300 es
+in vec2 aPos; out vec2 vP; void main(){ vP=aPos; gl_Position=vec4(aPos,.9999,1); }`,
+`#version 300 es
+precision highp float; in vec2 vP; uniform vec3 uEye; uniform vec2 uFov; uniform float uT,uOn,uTilt; uniform int uMode;` + OUT + `
+float h1(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }
+float ns(vec2 p){ vec2 i=floor(p),f=fract(p); f=f*f*(3.-2.*f);
+  return mix(mix(h1(i),h1(i+vec2(1,0)),f.x),mix(h1(i+vec2(0,1)),h1(i+vec2(1,1)),f.x),f.y); }
+float fbm(vec2 p){ float a=.5,s=0.; for(int i=0;i<4;i++){ s+=a*ns(p); p=p*2.03+7.1; a*=.5; } return s; }
+float pines(float x,float n,float hgt){ float i=floor(x*n),f=fract(x*n)-.5; float h=hgt*(.45+.55*h1(vec2(i,n)));
+  return h*(1.-abs(f)*2.)*(.82+.18*fract((1.-abs(f)*2.)*4.)); }
+void main(){
+  vec3 d=normalize(vec3(vP*uFov,-1.)); float c=cos(uTilt),s=sin(uTilt); d.yz=mat2(c,-s,s,c)*d.yz;
+  float az=d.x/-d.z, el=d.y/-d.z; vec3 col,gl=vec3(0);
+  if(el>0.){
+    col=mix(vec3(.035,.075,.15),vec3(.008,.015,.05),smoothstep(0.,.55,el));
+    vec2 g=vec2(az,el)*230.; float st=h1(floor(g));
+    if(st>.9965) col+=vec3(.75,.85,1.)*(.35+.65*pow(.5+.5*sin(uT*(1.+st*2.)+st*900.),2.));
+    for(int i=0;i<2;i++){ float k=float(i);
+      float base=.10+k*.07+.05*sin(az*2.6+uT*.13+k*2.)+.10*(fbm(vec2(az*2.+k*5.,uT*.07))-.5);
+      float y=el-base; float cur=smoothstep(0.,.025,y)*exp(-y*(8.-k*2.));
+      float ray=.35+.9*fbm(vec2(az*13.+uT*.16+k*9.,uT*.12));
+      vec3 a=mix(vec3(.06,.75,.42),vec3(.42,.16,.75),smoothstep(0.,.26,y));
+      col+=a*cur*ray*(.62-k*.2); gl+=a*cur*ray*.09; }
+    float m=.015+.10*fbm(vec2(az*2.2+3.,1.));
+    if(el<m) col=mix(vec3(.05,.085,.14),vec3(.17,.23,.32),smoothstep(.02,.0,m-el));
+    if(el<pines(az+.31,15.,.085)) col=vec3(.02,.065,.075);
+    if(el<pines(az,10.,.055)) col=vec3(.012,.04,.045);
+  } else {
+    vec3 p=uEye+d*(-uEye.y/d.y); float r=length(p.xz);
+    float n=fbm(p.xz*1.6)*.6+fbm(p.xz*6.)*.4;
+    col=mix(vec3(.13,.18,.27),vec3(.27,.35,.47),n); col=mix(vec3(.045,.08,.125),col,exp(-max(r-4.,0.)*.09));
+    vec3 w=uMode==2?vec3(1.,.62,.25):vec3(.95,.5,.3);
+    col+=w*.42*uOn*exp(-r*r*.055)*(.6+.6*n); col*=1.-.65*exp(-r*r*1.1);
+    float sp=h1(floor(p.xz*22.)); if(sp>.985) col+=.4*pow(.5+.5*sin(uT*2.+sp*4000.),6.);
+  }
+  oCol=vec4(col,1); oDir=vec4(.5,.5,0,1); oGlow=vec4(gl,1);
+}`],
+
+glyph: [`#version 300 es
+in vec2 aPos; void main(){ gl_Position=vec4(aPos,0,1); }`,
+`#version 300 es
+precision highp float; precision highp int;
+uniform sampler2D uCol,uDir,uGlow,uAtlas; uniform vec2 uCell,uGrid; out vec4 o;
+void main(){
+  ivec2 id=ivec2(floor(gl_FragCoord.xy/uCell)); vec2 f=fract(gl_FragCoord.xy/uCell);
+  vec3 c=vec3(0),pk=vec3(0); vec3 d=vec3(0);
+  for(int y=0;y<${SY};y++) for(int x=0;x<${SX};x++){ ivec2 q=id*ivec2(${SX},${SY})+ivec2(x,y);
+    vec3 s=texelFetch(uCol,q,0).rgb; c+=s; pk=max(pk,s); vec3 t=texelFetch(uDir,q,0).rgb; d+=vec3((t.rg*2.-1.)*t.b,t.b); }
+  const float N=${SX * SY}.; c/=N; d/=N; c=mix(c,pk,d.z>.5?.12:.35);
+  float l=max(c.r,max(c.g,c.b)); int k;
+  if(d.z>.5){ float a=.5*atan(d.y,d.x); int ai=int(floor(mod(a/3.14159265*12.+.5,12.)));
+    k=ai*4+int(clamp(l*5.5,0.,3.)); }
+  else { float j=fract(sin(dot(vec2(id),vec2(12.99,78.23)))*43758.5)-.5;
+    k=48+int(clamp(pow(l,.75)*12.5+j*1.6*(1.-l),0.,11.)); }
+  vec2 uv=(vec2(k%16,k/16)+vec2(f.x,1.-f.y))/vec2(16,10);
+  float ink=textureLod(uAtlas,uv,0.).r;
+  vec2 g=gl_FragCoord.xy/(uCell*uGrid);
+  vec3 b=textureLod(uGlow,g,2.).rgb*.7+textureLod(uGlow,g,3.5).rgb*1.2+textureLod(uGlow,g,5.).rgb*1.3;
+  vec3 hue=c/max(l,.001);
+  vec3 r=c*.3+hue*ink*min(pow(l,.8)*1.5,1.15)+b*(.4+ink*.6);
+  vec2 v=g*2.-1.; r*=1.-.28*dot(v*v,v*v)*.5;
+  o=vec4(1.-exp(-r*1.5),1);
+}`],
+
+text: [COMMON + `
+in vec4 aPos; in float aCh; uniform vec2 uCell,uCan; flat out float vCh; out float vA;
+void main(){
+  vec3 p=place(aPos.xyz); vec4 a=uVP*vec4(p,1.);
+  vec3 n=place(vec3(aPos.x*1.05,aPos.y,aPos.z*1.05))-p; float f=normalize(n).z;
+  vA=smoothstep(.12,.5,f)*step(aPos.w,uOn); vCh=aCh;
+  gl_Position=vA<.01?vec4(2,2,2,1):vec4(a.xy/a.w,0,1); gl_PointSize=uCell.y*1.25;
+}`, `#version 300 es
+precision highp float; flat in float vCh; in float vA; uniform sampler2D uAtlas; uniform vec2 uCell; out vec4 o;
+void main(){
+  vec2 q=gl_PointCoord-.5; q.x*=uCell.y/uCell.x; if(abs(q.x)>.5) discard; q+=.5;
+  float k=64.+vCh; float i=textureLod(uAtlas,(vec2(mod(k,16.),floor(k/16.))+q)/vec2(16,10),0.).r;
+  o=vec4(vec3(1.,.86,.5)*i,(.55+.45*i)*vA);
+}`]};
+
+const P = {};
+for (const k in progs) {
+  const p = gl.createProgram();
+  progs[k].forEach((src, i) => {
+    const s = gl.createShader(i ? gl.FRAGMENT_SHADER : gl.VERTEX_SHADER);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(k + (i ? ' frag: ' : ' vert: ') + gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  });
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(k + ': ' + gl.getProgramInfoLog(p));
+  const u = {};
+  for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i--;) {
+    const n = gl.getActiveUniform(p, i).name; u[n] = gl.getUniformLocation(p, n);
+  }
+  P[k] = {p, u};
+}
+
+function geo(prog, data, layout, mode) {
+  const vao = gl.createVertexArray(), b = gl.createBuffer();
+  const stride = layout.reduce((a, l) => a + l[1], 0);
+  gl.bindVertexArray(vao); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  let off = 0;
+  for (const [n, s] of layout) {
+    const l = gl.getAttribLocation(P[prog].p, n);
+    if (l >= 0) { gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, s, gl.FLOAT, false, stride * 4, off * 4); }
+    off += s;
+  }
+  return {prog, vao, n: data.length / stride, mode, b};
+}
+
+/* ---------- el árbol ---------- */
+const radius = y => 1.42 * Math.pow(Math.max(1 - (y - .3) / 3.05, 0), .92) + .03;
+const PAL = [[1, .16, .12], [1, .68, .15], [.2, .55, 1], [.95, .25, .8], [.2, .95, .45]];
+const balls = [], bulbs = [];
+for (let i = 0; i < 210; i++) {                       // guirnalda de focos en espiral
+  const u = i / 209, y = .38 + 2.75 * (1 - Math.pow(1 - u, 1.45)), a = u * TAU * 8.5, r = radius(y) * 1.03 + .1;
+  const b = {p: [Math.cos(a) * r, y - r * .13, Math.sin(a) * r], c: PAL[i % 5], ph: rnd()};
+  bulbs.push(b); balls.push(...b.p, ...b.c, b.ph, .034, 1);
+}
+const ORN = [[.85, .08, .1], [.95, .65, .18], [.75, .8, .9], [.12, .35, .8]];
+for (let i = 0; i < 64; i++) {                        // esferas
+  const y = .4 + 2.35 * Math.pow((i + .5) / 64, 1.25), a = i * 2.39996, r = radius(y) + .06;
+  balls.push(Math.cos(a) * r, y - r * .2, Math.sin(a) * r, ...ORN[i % 4], 0, rr(.065, .09), 0);
+}
+
+const S = [];
+function strand(a, b, ca, cb, lit, ph) {
+  S.push(...a, ...b, ...ca, ...lit, ph, 0, ...b, ...a, ...cb, ...lit, ph, 1);
+}
+function litAt(p) {                                    // foco más cercano: tiñe las hojas
+  let m = 9, n;
+  for (const b of bulbs) { const d = (b.p[0]-p[0])**2 + (b.p[1]-p[1])**2 + (b.p[2]-p[2])**2; if (d < m) { m = d; n = b; } }
+  const k = Math.exp(-m * 45) * .8; return [n.c.map(v => v * k), n.ph];
+}
+const TIERS = 13;
+for (let t = 0; t < TIERS; t++) {
+  const y0 = .42 + 2.86 * Math.pow(t / (TIERS - 1), .93), R0 = radius(y0), nb = Math.round(10 + 22 * R0);
+  for (let j = 0; j < nb; j++) {
+    const a = (j + rr(-.3, .3)) / nb * TAU + t * 1.7, R = R0 * rr(.86, 1.08), yb = y0 + rr(-.05, .05);
+    const at = s => { const w = a + (s - .5) * .12;
+      return [Math.cos(w) * R * s, yb + .1 * (1 - s) - .36 * R * Math.pow(s, 1.6) + .06 * R * s ** 6, Math.sin(w) * R * s]; };
+    const nn = Math.round(34 + 150 * R);
+    for (let i = 0; i < nn; i++) {
+      const s = Math.pow(rnd(), .6), p = at(s), q = at(Math.min(s + .06, 1.06));
+      const side = rr(-1, 1), len = rr(.07, .15) * (.6 + .4 * R0);
+      let d = [q[0]-p[0] - Math.sin(a) * side * .1, q[1]-p[1] + rr(-.075, .03), q[2]-p[2] + Math.cos(a) * side * .1];
+      const m = Math.hypot(...d) || 1; const e = p.map((v, x) => v + d[x] / m * len);
+      const g = .05 + .62 * s ** 3 * rr(.55, 1.2), snow = s > .55 && rnd() < .05;
+      const c = snow ? [.5, .62, .72] : [g * .16, g * .9, g * .36], [lit, ph] = litAt(e);
+      strand(p, e, c.map(v => v * .5), c, lit, ph);
+    }
+  }
+}
+for (let i = 0; i < 900; i++) {                        // tronco
+  const a = rnd() * TAU, y = rr(0, .5), r = .13 + (.5 - y) * .05, g = rr(.5, 1), c = [.34 * g, .2 * g, .1 * g];
+  strand([Math.cos(a) * r, y, Math.sin(a) * r], [Math.cos(a) * r, y + .1, Math.sin(a) * r], c, c, [0, 0, 0], 0);
+}
+
+const M = [];
+const tri = (a, b, c, k, e) => { for (const p of [a, b, c]) M.push(...p, ...k, e); };
+for (let i = 0; i < 10; i++) {                         // estrella
+  const pt = n => { const a = n * Math.PI / 5 + Math.PI / 2, r = n % 2 ? .1 : .25; return [Math.cos(a) * r, 3.42 + Math.sin(a) * r, 0]; };
+  for (const z of [.07, -.07]) tri([0, 3.42, z], pt(i), pt(i + 1), i % 2 ? [1, .72, .22] : [1, .92, .55], 1);
+}
+function box(x, z, w, h, d, rot, col, y = 0) {
+  const c = Math.cos(rot), s = Math.sin(rot);
+  const v = (a, b, e) => [x + (a * w * c - e * d * s) / 2, y + b * h, z + (a * w * s + e * d * c) / 2];
+  const face = (p, q, r, t, k) => { const cc = col.map(m => m * k); tri(p, q, r, cc, 0); tri(p, r, t, cc, 0); };
+  face(v(-1,0,1), v(1,0,1), v(1,1,1), v(-1,1,1), .8);  face(v(-1,0,-1), v(1,0,-1), v(1,1,-1), v(-1,1,-1), .55);
+  face(v(1,0,-1), v(1,0,1), v(1,1,1), v(1,1,-1), .65); face(v(-1,0,-1), v(-1,0,1), v(-1,1,1), v(-1,1,-1), .7);
+  face(v(-1,1,-1), v(1,1,-1), v(1,1,1), v(-1,1,1), 1.1);
+}
+[[.75, .85, .42, .3, .4, .3, [.7, .1, .13], [1, .8, .35]], [-.7, .95, .36, .4, .36, -.4, [.12, .3, .7], [.85, .9, 1]],
+ [.08, 1.2, .5, .22, .34, .1, [.1, .5, .28], [1, .3, .25]], [-1.05, -.45, .4, .3, .4, .8, [.75, .5, .12], [.8, .1, .12]],
+ [.95, -.75, .42, .36, .38, -.6, [.55, .2, .6], [1, .85, .5]], [-.1, -1.2, .46, .26, .36, .2, [.7, .1, .13], [.9, .9, 1]]]
+.forEach(([x, z, w, h, d, r, c, k]) => { box(x, z, w, h, d, r, c); box(x, z, w * .2, h * 1.03, d * 1.03, r, k); box(x, z, w * 1.03, h * 1.03, d * .2, r, k); });
+
+const snow = []; for (let i = 0; i < 8000; i++) snow.push(rnd());
+const full = [-1, -1, 3, -1, -1, 3];
+const L3 = [['aPos', 3], ['aCol', 3]];
+const G = {
+  sky: geo('sky', full, [['aPos', 2]], gl.TRIANGLES),
+  strand: geo('strand', S, [['aPos', 3], ['aOther', 3], ['aCol', 3], ['aLit', 3], ['aInfo', 2]], gl.LINES),
+  mesh: geo('mesh', M, [...L3, ['aE', 1]], gl.TRIANGLES),
+  ball: geo('ball', balls, [...L3, ['aInfo', 3]], gl.POINTS),
+  snow: geo('snow', snow, [['aSeed', 4]], gl.POINTS),
+  glyph: geo('glyph', full, [['aPos', 2]], gl.TRIANGLES),
+};
+
+/* ---------- cinta de comandos ---------- */
+const CMDS = 'sudo apt install navidad  *  git commit -m "noel"  *  chmod +x regalos  *  ssh polo@norte  *  ' +
+             'tar -czvf trineo.tar.gz renos/  *  systemctl start villancicos  *  grep -ri alegria /casa  *  ';
+function ribbon(cellW) {                               // cellW = ancho de celda en unidades del mundo
+  const T = []; let u = 0, i = 0;
+  while (u < 1) {                                      // de arriba hacia abajo, se lee de izquierda a derecha
+    const y = 2.75 - 2.2 * u, r = radius(y) + .1, a = -u * TAU * 4.2;
+    T.push(Math.cos(a) * r, y - r * .15, Math.sin(a) * r, 1 - u * .8, CMDS.charCodeAt(i++ % CMDS.length) - 32);
+    u += cellW * 1.12 / (r * TAU * 4.2);
+  }
+  if (G.text) { gl.deleteBuffer(G.text.b); gl.deleteVertexArray(G.text.vao); }
+  G.text = geo('text', T, [['aPos', 4], ['aCh', 1]], gl.POINTS);
+}
+
+/* ---------- atlas de caracteres ---------- */
+const tex = () => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); return t; };
+const par = (min, mag) => { gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, min); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, mag);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); };
+let atlas;
+function makeAtlas(w, h) {
+  const c = document.createElement('canvas'); c.width = w * 16; c.height = h * 10;
+  const x = c.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, c.width, c.height);
+  x.fillStyle = x.strokeStyle = '#fff'; x.lineCap = 'round'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.font = `bold ${Math.round(h * .92)}px "JetBrains Mono","DejaVu Sans Mono",monospace`;
+  const cell = (k, fn) => { x.save(); x.translate(k % 16 * w, (k >> 4) * h); x.beginPath(); x.rect(0, 0, w, h); x.clip(); x.translate(w / 2, h / 2); fn(); x.restore(); };
+  for (let a = 0; a < 12; a++) for (let q = 0; q < 4; q++) cell(a * 4 + q, () => {
+    const t = a / 12 * Math.PI, r = h * (.26 + q * .07);
+    x.lineWidth = w * (.13 + q * .07); x.beginPath();
+    x.moveTo(-Math.cos(t) * r, Math.sin(t) * r); x.lineTo(Math.cos(t) * r, -Math.sin(t) * r); x.stroke();
+  });
+  [...' .·:;+*ox%#@'].forEach((s, i) => cell(48 + i, () => x.fillText(s, 0, h * .04)));
+  for (let i = 0; i < 95; i++) cell(64 + i, () => x.fillText(String.fromCharCode(32 + i), 0, h * .04));
+  if (atlas) gl.deleteTexture(atlas);
+  atlas = tex(); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c); par(gl.LINEAR, gl.LINEAR);
+}
+
+/* ---------- cámara y tamaño ---------- */
+let fb, T3 = [], rb, cw, ch, cols, rows, iw, ih, VP, fov, eye, tilt;
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  cv.width = Math.max(innerWidth * dpr | 0, 1); cv.height = Math.max(innerHeight * dpr | 0, 1);
+  const k = Math.min(1.15, Math.max(.8, innerHeight / 1000)) * (innerWidth < 700 ? .72 : 1);
+  cw = Math.max(4, Math.round(6.5 * k * dpr)); ch = Math.max(7, Math.round(11 * k * dpr));
+  cols = Math.ceil(cv.width / cw); rows = Math.ceil(cv.height / ch); iw = cols * SX; ih = rows * SY;
+  T3.forEach(t => gl.deleteTexture(t)); if (fb) gl.deleteFramebuffer(fb); if (rb) gl.deleteRenderbuffer(rb);
+  fb = gl.createFramebuffer(); T3 = [];
+  for (let i = 0; i < 3; i++) {
+    const t = tex(); gl.texStorage2D(gl.TEXTURE_2D, i == 2 ? Math.floor(Math.log2(Math.max(iw, ih))) + 1 : 1, gl.RGBA8, iw, ih);
+    par(i == 2 ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST, i == 2 ? gl.LINEAR : gl.NEAREST); T3.push(t);
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  T3.forEach((t, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0));
+  rb = gl.createRenderbuffer(); gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, iw, ih);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+  gl.drawBuffers([0, 1, 2].map(i => gl.COLOR_ATTACHMENT0 + i));
+
+  // El lienzo de celdas puede sobresalir un poco: se usa su tamaño real.
+  const W = cols * cw, H = rows * ch, asp = W / H, ty = .34;
+  const dist = Math.max(7.1, 1.95 / (ty * asp)); fov = [ty * asp, ty];
+  eye = [0, 2.3, dist]; tilt = Math.atan2(.72, dist);
+  const c = Math.cos(tilt), s = Math.sin(tilt), n = .5, f = 40, A = (f + n) / (n - f), B = 2 * f * n / (n - f);
+  // vista: traslada -eye y gira en X; proyección con apertura fov
+  const V = [[1, 0, 0, 0], [0, c, -s, -c * eye[1] + s * eye[2]], [0, s, c, -s * eye[1] - c * eye[2]]];
+  const R = [V[0].map(v => v / fov[0]), V[1].map(v => v / fov[1]), V[2].map((v, i) => v * A + (i == 3 ? B : 0)), V[2].map(v => -v)];
+  VP = new Float32Array(16); R.forEach((r, i) => r.forEach((v, j) => VP[j * 4 + i] = v));
+  makeAtlas(cw, ch); ribbon(2 * dist * ty * cw / H);
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- interacción ---------- */
+let mode = 0, rot = 0, vel = 0, wind = 0, drag = null, moved = 0;
+cv.addEventListener('pointerdown', e => { drag = e.clientX; moved = 0; cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointermove', e => {
+  wind += Math.max(-.08, Math.min(.08, e.movementX * .0015));
+  if (drag !== null) { const d = e.clientX - drag; moved += Math.abs(d); drag = e.clientX; rot += d * .006; vel = d * .006; }
+});
+cv.addEventListener('pointerup', () => { if (drag !== null && moved < 5) mode = (mode + 1) % 3; drag = null; });
+cv.addEventListener('pointercancel', () => drag = null);
+addEventListener('keydown', e => {
+  if (e.key.toLowerCase() == 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+});
+setTimeout(() => document.getElementById('hint').style.opacity = 0, 9000);
+
+/* ---------- bucle ---------- */
+const q = new URLSearchParams(location.search), still = q.has('t') ? +q.get('t') : null;
+if (q.has('luces')) mode = +q.get('luces') % 3;
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const ease = x => { x = Math.min(Math.max(x, 0), 1); return x * x * (3 - 2 * x); };
+let t = calm ? 12 : 0, last = performance.now();
+function draw(name, set) {
+  const g = G[name], {p, u} = P[g.prog]; gl.useProgram(p); gl.bindVertexArray(g.vao);
+  const f = (n, ...v) => u[n] && gl['uniform' + v.length + 'f'](u[n], ...v);
+  const tm = still ?? t;
+  if (u.uVP) gl.uniformMatrix4fv(u.uVP, false, VP);
+  if (u.uMode) gl.uniform1i(u.uMode, mode);
+  f('uT', tm); f('uRot', rot + tm * .16); f('uWind', wind); f('uRes', iw, ih);
+  f('uGrow', ease(tm / 4)); f('uOn', ease((tm - 3.2) / 2.6)); f('uSpin', tm * .5);
+  f('uPx', 1, (ch / SY) ? (cw / SX) / (ch / SY) : 1); f('uEye', ...eye); f('uFov', ...fov); f('uTilt', tilt);
+  f('uCell', cw, ch); f('uGrid', cols, rows);
+  if (set) set(u);
+  gl.drawArrays(g.mode, 0, g.n);
+}
+function bind(u, n, i, t) { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(u[n], i); }
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, .1); last = now;
+  if (!calm) t += dt;
+  wind *= Math.exp(-dt * 1.8); wind = Math.max(-.5, Math.min(.5, wind));
+  if (drag === null) { rot += vel; vel *= Math.exp(-dt * 3); }
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0, 0, iw, ih);
+  gl.enable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.depthMask(false); draw('sky'); gl.depthMask(true);
+  draw('strand'); draw('mesh'); draw('ball'); draw('snow');
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, T3[2]); gl.generateMipmap(gl.TEXTURE_2D);
+
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.disable(gl.DEPTH_TEST);
+  gl.viewport(0, 0, cols * cw, rows * ch);
+  draw('glyph', u => { bind(u, 'uCol', 0, T3[0]); bind(u, 'uDir', 1, T3[1]); bind(u, 'uGlow', 2, T3[2]); bind(u, 'uAtlas', 3, atlas); });
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  draw('text', u => bind(u, 'uAtlas', 3, atlas));
+  window.frames_ = (window.frames_ || 0) + 1;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
