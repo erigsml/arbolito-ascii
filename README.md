@@ -4,15 +4,23 @@ Un árbol de Navidad 3D dibujado con caracteres, en tu terminal. Sin dependencia
 
 ![El arbolito en la terminal](captura.png)
 
-## Verlo en la terminal
+## Verlo ya, sin instalar nada
 
-Necesitas Node 18 o más nuevo y una terminal con color de 24 bits.
+```bash
+curl miarbol-navidad.duckdns.org
+```
+
+Dura 40 segundos. Con la ventana más grande se ve mejor: agrega `/m` (120x35) o `/g` (180x50). El mismo enlace, abierto en el navegador, muestra la [versión web](https://miarbol-navidad.duckdns.org).
+
+## Versión interactiva
+
+Se adapta al tamaño de tu ventana y puedes girarlo. Necesitas Node 18 o más nuevo y una terminal con color de 24 bits.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/erigsml/arbolito-ascii/main/arbolito.mjs | node
 ```
 
-Para que dure 20 segundos, agrega `- 20` al final. Mientras más pequeña la letra y más grande la ventana, mejor se ve.
+Para que dure 20 segundos, agrega `- 20` al final.
 
 | Control | Qué hace |
 |---|---|
@@ -22,9 +30,12 @@ Para que dure 20 segundos, agrega `- 20` al final. Mientras más pequeña la let
 
 Los comandos de la cinta son solo texto: no se ejecuta ninguno.
 
-## Verlo en el navegador
+## Servirlo tú mismo
 
-Descarga `index.html` y ábrelo. Necesita WebGL2.
+```bash
+node servidor.mjs --grabar   # genera los cuadros, una sola vez
+node servidor.mjs            # escucha en 127.0.0.1:3850
+```
 
 ## Créditos
 
