@@ -39,6 +39,8 @@ http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Vary: 'User-Agent' }); return res.end(req.method == 'HEAD' ? '' : web);
   }
   if (req.method == 'HEAD') return say(200, '');
+  if (!res.socket) return req.socket.destroy();   // petición encolada en la misma conexión: no ocupa cupo
+  // El proxy debe sobrescribir X-Real-IP siempre (nginx: proxy_set_header X-Real-IP $remote_addr).
   const ip = req.headers['x-real-ip'] || req.socket.remoteAddress, mine = ips.get(ip) || 0;
   if (live >= MAX || mine >= PER_IP) return say(503, 'Hay mucha gente viendo el arbolito. Prueba en un minuto.');
   live++; ips.set(ip, mine + 1);
@@ -48,7 +50,7 @@ http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
   // Sin pantalla alterna ni cursor oculto: con Ctrl+C la terminal queda bien.
   res.write('\x1b[0m\x1b[2J\x1b[H');
-  const { fd, ends } = clips[path], hard = setTimeout(() => res.destroy(), SECS * 3000); res.on('close', () => clearTimeout(hard));
+  const { fd, ends } = clips[path], hard = setTimeout(() => req.socket.destroy(), SECS * 3000); res.on('close', () => clearTimeout(hard));
   let i = 0, next = performance.now();
   const step = () => {
     if (over) return;

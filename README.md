@@ -37,6 +37,8 @@ node servidor.mjs --grabar   # genera los cuadros, una sola vez
 node servidor.mjs            # escucha en 127.0.0.1:3850
 ```
 
+Va detrás de un proxy que sobrescriba siempre `X-Real-IP`; en nginx: `proxy_set_header X-Real-IP $remote_addr;`. De eso depende el límite por persona.
+
 ## Créditos
 
 La idea de que cada trazo siga el ángulo de la hoja viene de [living-ascii](https://github.com/yusen-dev/living-ascii). El código de este árbol está escrito desde cero.
